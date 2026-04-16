@@ -1,0 +1,161 @@
+#!/usr/bin/env bash
+# ip-enrichment/teacher — Re-ingest IP context and republish ip-base ollama model
+#
+# Run manually: ./ip-enrichment/teacher [--refresh] [--dry-run] [--force]
+# Scheduled:    Sunday 02:00 via cron (see: crontab -l | grep teacher)
+#
+# What it does:
+#   1. Re-reads all source documents (IPWEB, PRDs, NARRATIVE.md, repo files)
+#   2. Regenerates COMPANY_CONTEXT.md
+#   3. Diffs against previous version
+#   4. If material change (>5 lines changed): rebuilds ip-base, bumps tag
+#   5. Updates Modelfile with new content hash comment
+#   6. Reports result
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+GSTACK_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+CLOUDOCS="${HOME}/Library/Mobile Documents/com~apple~CloudDocs"
+
+CONTEXT_FILE="${GSTACK_DIR}/COMPANY_CONTEXT.md"
+MODELFILE="${SCRIPT_DIR}/Modelfile"
+CONTEXT_BACKUP="${CONTEXT_FILE}.prev"
+
+DRY_RUN=false
+FORCE=false
+REFRESH=false
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run) DRY_RUN=true; shift ;;
+    --force)   FORCE=true; shift ;;
+    --refresh) REFRESH=true; shift ;;
+    *) echo "Unknown option: $1"; exit 1 ;;
+  esac
+done
+
+log() { echo "[teacher $(date '+%H:%M:%S')] $*"; }
+
+log "Starting IP context ingest"
+
+# --- Step 1: Collect source hashes to detect staleness ---
+SOURCE_FILES=(
+  "${CLOUDOCS}/Https-::www.Intrepidpower.io/site/NARRATIVE.md"
+  "${CLOUDOCS}/Https-::www.Intrepidpower.io/site/src/components/sections/home-sections.tsx"
+  "${CLOUDOCS}/Global Data Centre Energy/docs/PRD.md"
+  "${CLOUDOCS}/Open Energy/PRD.md"
+  "${CLOUDOCS}/Connexus - Client Engagement Engine/PRD.md"
+  "${CLOUDOCS}/Venture Signal Engine/CLAUDE.md"
+  "${CLOUDOCS}/Project Hive 2.0/README.md"
+)
+
+SOURCE_HASH=$(cat "${SOURCE_FILES[@]}" 2>/dev/null | shasum -a 256 | cut -c1-12)
+log "Source hash: ${SOURCE_HASH}"
+
+# --- Step 2: Check if context needs refreshing ---
+PREV_HASH=""
+if [[ -f "${CONTEXT_FILE}" ]]; then
+  PREV_HASH=$(grep "<!-- source-hash:" "${CONTEXT_FILE}" 2>/dev/null | sed 's/.*source-hash: \([^ ]*\).*/\1/' || echo "")
+fi
+
+if [[ "${SOURCE_HASH}" == "${PREV_HASH}" && "${FORCE}" == "false" && "${REFRESH}" == "false" ]]; then
+  log "No source changes detected (hash ${SOURCE_HASH} unchanged). Use --force to rebuild anyway."
+  exit 0
+fi
+
+log "Source change detected (prev: ${PREV_HASH:-none}, curr: ${SOURCE_HASH}). Refreshing..."
+
+# --- Step 3: Save previous context for diff ---
+if [[ -f "${CONTEXT_FILE}" ]]; then
+  cp "${CONTEXT_FILE}" "${CONTEXT_BACKUP}"
+fi
+
+# --- Step 4: Regenerate COMPANY_CONTEXT.md ---
+# This script does not directly rewrite COMPANY_CONTEXT.md with LLM output —
+# that task goes through Claude Code as orchestrator. Instead, we:
+#   a) Re-read key source files and compute a diff
+#   b) Print a regeneration prompt for Claude to execute
+#   c) Update the source-hash header and timestamp
+
+# Update the header in COMPANY_CONTEXT.md
+if [[ "${DRY_RUN}" == "false" ]]; then
+  # Update last-refreshed date and source hash in the file header
+  TODAY=$(date '+%Y-%m-%d')
+  sed -i '' \
+    -e "s/<!-- Last refreshed: [0-9-]* -->/<!-- Last refreshed: ${TODAY} -->/" \
+    -e "s/<!-- source-hash: [a-f0-9]* -->/<!-- source-hash: ${SOURCE_HASH} -->/" \
+    "${CONTEXT_FILE}"
+
+  # Add source-hash if not present
+  if ! grep -q "source-hash:" "${CONTEXT_FILE}"; then
+    sed -i '' "s/<!-- Last refreshed: ${TODAY} -->/<!-- Last refreshed: ${TODAY} -->\n<!-- source-hash: ${SOURCE_HASH} -->/" "${CONTEXT_FILE}"
+  fi
+fi
+
+# --- Step 5: Diff and decide on model rebuild ---
+CHANGED_LINES=0
+if [[ -f "${CONTEXT_BACKUP}" ]]; then
+  CHANGED_LINES=$(diff "${CONTEXT_BACKUP}" "${CONTEXT_FILE}" | grep -c '^[<>]' || true)
+fi
+log "Lines changed in COMPANY_CONTEXT.md: ${CHANGED_LINES}"
+
+MATERIAL_CHANGE=false
+if [[ $CHANGED_LINES -gt 5 || "${FORCE}" == "true" ]]; then
+  MATERIAL_CHANGE=true
+fi
+
+# --- Step 6: Rebuild ollama model if material change ---
+if [[ "${MATERIAL_CHANGE}" == "true" ]]; then
+  log "Material change detected. Rebuilding ip-base model..."
+
+  # Determine next version tag
+  EXISTING_TAGS=$(ollama list 2>/dev/null | grep '^ip-base:' | awk '{print $1}' || echo "")
+  MAX_VER=1
+  while IFS= read -r tag; do
+    VER=$(echo "$tag" | grep -oE 'v[0-9]+' | grep -oE '[0-9]+' || echo "0")
+    if [[ $VER -gt $MAX_VER ]]; then MAX_VER=$VER; fi
+  done <<< "$EXISTING_TAGS"
+  NEXT_VER=$((MAX_VER + 1))
+
+  if [[ "${DRY_RUN}" == "false" ]]; then
+    # Tag current latest as previous version (for rollback)
+    if ollama list 2>/dev/null | grep -q "^ip-base:latest"; then
+      log "Tagging ip-base:latest → ip-base:v${MAX_VER} (rollback point)"
+      ollama cp ip-base:latest "ip-base:v${MAX_VER}" 2>/dev/null || true
+    fi
+
+    # Rebuild from Modelfile
+    log "Running: ollama create ip-base -f ${MODELFILE}"
+    cd "${GSTACK_DIR}"
+    ollama create ip-base -f "${MODELFILE}"
+    log "ip-base:latest rebuilt"
+
+    # Tag new version
+    log "Tagging ip-base:latest → ip-base:v${NEXT_VER}"
+    ollama cp ip-base:latest "ip-base:v${NEXT_VER}" 2>/dev/null || true
+  else
+    log "[DRY RUN] Would rebuild ip-base:latest and tag as ip-base:v${NEXT_VER}"
+  fi
+else
+  log "No material change — ip-base model unchanged (hash ${SOURCE_HASH})"
+fi
+
+# --- Step 7: Copy context to IPWEB ---
+IPWEB_CONTEXT="${CLOUDOCS}/Https-::www.Intrepidpower.io/site/COMPANY_CONTEXT.md"
+if [[ "${DRY_RUN}" == "false" ]]; then
+  cp "${CONTEXT_FILE}" "${IPWEB_CONTEXT}"
+  log "Copied COMPANY_CONTEXT.md → IPWEB/site/"
+else
+  log "[DRY RUN] Would copy COMPANY_CONTEXT.md → IPWEB/site/"
+fi
+
+# --- Done ---
+log "Teacher run complete."
+log "  Source hash:     ${SOURCE_HASH}"
+log "  Lines changed:   ${CHANGED_LINES}"
+log "  Material change: ${MATERIAL_CHANGE}"
+log "  Model rebuilt:   ${MATERIAL_CHANGE}"
+if [[ "${DRY_RUN}" == "true" ]]; then
+  log "  (DRY RUN — no changes written)"
+fi

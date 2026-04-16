@@ -1,5 +1,24 @@
 # gstack development
 
+## Intrepid Power Integration
+
+**CRITICAL: Claude = orchestration only. llama (via ollama) = all NLP, classification, enrichment, inference.**
+
+This instance of gstack is the unified scraper/enrichment platform for three Intrepid Power intelligence products:
+- **VSE** (Venture Signal Engine) — venture/startup signal scanning
+- **Global Atlas** — data centre intel, energy infrastructure tracking
+- **Connexus** — client engagement enrichment, CRM data
+
+Architecture constraint: Claude Code uses gstack `/browse` to navigate and scrape. Raw content is always piped through `ip-enrichment/enrich` (calls llama via ollama at `localhost:11434`) before any DB write. Never use Claude inference on scraped content.
+
+See [docs/INTREPID_ARCHITECTURE.md](docs/INTREPID_ARCHITECTURE.md) for full architecture.
+
+Scraper configs: `scrapers/vse.yaml`, `scrapers/global-atlas.yaml`, `scrapers/connexus.yaml`
+
+Ollama models: `llama3.1:8b` (primary), `qwen2.5` (fallback). Verify with `ollama list`.
+
+---
+
 ## Commands
 
 ```bash

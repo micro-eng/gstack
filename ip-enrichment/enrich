@@ -1,0 +1,181 @@
+#!/usr/bin/env bash
+# ip-enrichment/enrich — Route raw scraped content through llama via ollama
+#
+# Usage:
+#   echo "raw text" | ./enrich --task classify --project vse
+#   cat page.txt   | ./enrich --task extract  --project global-atlas
+#   cat profile.txt| ./enrich --task enrich   --project connexus
+#
+# Tasks:
+#   classify  — tag content type and relevance (returns JSON)
+#   extract   — pull structured fields from raw text (returns JSON)
+#   score     — signal strength / confidence scoring (returns JSON)
+#   summarize — compress long content to key facts (returns text)
+#   enrich    — classify + extract + score in one call (returns JSON)
+#
+# Options:
+#   --task    TASK         required: classify|extract|score|summarize|enrich
+#   --project PROJECT      required: vse|global-atlas|connexus
+#   --model   MODEL        default: ip-base:latest (falls back to llama3.1:8b, then qwen2.5)
+#   --schema  SCHEMA_FILE  optional: path to JSON schema for output validation
+#   --timeout SECONDS      default: 120
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+OLLAMA_API="${OLLAMA_API:-http://localhost:11434}"
+DEFAULT_MODEL="${LLAMA_MODEL:-ip-base:latest}"
+FALLBACK_MODEL="llama3.1:8b"
+FALLBACK2_MODEL="qwen2.5"
+TIMEOUT=120
+TASK=""
+PROJECT=""
+MODEL="$DEFAULT_MODEL"
+SCHEMA_FILE=""
+
+# Parse args
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --task)     TASK="$2"; shift 2 ;;
+    --project)  PROJECT="$2"; shift 2 ;;
+    --model)    MODEL="$2"; shift 2 ;;
+    --schema)   SCHEMA_FILE="$2"; shift 2 ;;
+    --timeout)  TIMEOUT="$2"; shift 2 ;;
+    -h|--help)
+      sed -n '2,20p' "$0" | sed 's/^# //'
+      exit 0
+      ;;
+    *) echo "Unknown option: $1" >&2; exit 1 ;;
+  esac
+done
+
+# Validate required args
+if [[ -z "$TASK" ]]; then
+  echo "Error: --task is required (classify|extract|score|summarize|enrich)" >&2
+  exit 1
+fi
+if [[ -z "$PROJECT" ]]; then
+  echo "Error: --project is required (vse|global-atlas|connexus)" >&2
+  exit 1
+fi
+
+# Check ollama is running
+if ! curl -sf "${OLLAMA_API}/api/tags" > /dev/null 2>&1; then
+  echo "Error: ollama server not reachable at ${OLLAMA_API}" >&2
+  echo "Run: ollama serve" >&2
+  exit 2
+fi
+
+# Check model availability, fall back if needed
+AVAILABLE_MODELS=$(curl -sf "${OLLAMA_API}/api/tags" | python3 -c "import sys,json; d=json.load(sys.stdin); print('\n'.join(m['name'] for m in d.get('models',[])))" 2>/dev/null || echo "")
+if ! echo "$AVAILABLE_MODELS" | grep -q "^${MODEL}"; then
+  echo "Warning: model '${MODEL}' not found, falling back to '${FALLBACK_MODEL}'" >&2
+  MODEL="$FALLBACK_MODEL"
+fi
+if ! echo "$AVAILABLE_MODELS" | grep -q "^${MODEL}"; then
+  echo "Warning: model '${MODEL}' not found, falling back to '${FALLBACK2_MODEL}'" >&2
+  MODEL="$FALLBACK2_MODEL"
+fi
+
+# Load system prompt for the task
+PROMPT_FILE="${SCRIPT_DIR}/prompts/${TASK}.txt"
+if [[ ! -f "$PROMPT_FILE" ]]; then
+  # Use embedded default prompts
+  case "$TASK" in
+    classify)
+      SYSTEM_PROMPT="You are a precise content classifier for the Intrepid Power intelligence platform. Analyze the provided text and return ONLY valid JSON with these fields: {\"relevant\": bool, \"category\": string, \"confidence\": float 0-1, \"reason\": string}. For project '${PROJECT}': vse=venture/startup signals, global-atlas=data centre/energy infrastructure, connexus=client engagement/CRM signals. Be strict: irrelevant content should get relevant=false."
+      ;;
+    extract)
+      SYSTEM_PROMPT="You are a precise structured data extractor for the Intrepid Power intelligence platform. Extract key facts from the provided text and return ONLY valid JSON. For project '${PROJECT}': vse=extract company/funding/investors/date/amount, global-atlas=extract facility_name/operator/location/capacity_mw/energy_source/status, connexus=extract contact_name/company/role/news/triggers. Include a 'confidence' float 0-1 field."
+      ;;
+    score)
+      SYSTEM_PROMPT="You are a signal scoring engine for the Intrepid Power intelligence platform. Score the provided content and return ONLY valid JSON: {\"signal_strength\": float 0-1, \"urgency\": \"low|medium|high\", \"action_recommended\": string, \"reasoning\": string}. Higher score = stronger/more actionable signal for project '${PROJECT}'."
+      ;;
+    summarize)
+      SYSTEM_PROMPT="You are a concise summarizer for the Intrepid Power intelligence platform. Summarize the key facts from the provided text in 2-3 sentences. Focus on the most actionable intelligence for project '${PROJECT}'. Return plain text, no JSON."
+      ;;
+    enrich)
+      SYSTEM_PROMPT="You are a full enrichment engine for the Intrepid Power intelligence platform. Analyze the provided text and return ONLY valid JSON with these fields: {\"relevant\": bool, \"category\": string, \"confidence\": float, \"extracted\": object, \"signal_strength\": float 0-1, \"summary\": string, \"action\": string}. For project '${PROJECT}': extract the most relevant structured data + score it + summarize it. Be precise and strict."
+      ;;
+    *)
+      echo "Error: Unknown task '${TASK}'. Must be: classify|extract|score|summarize|enrich" >&2
+      exit 1
+      ;;
+  esac
+else
+  SYSTEM_PROMPT="$(cat "$PROMPT_FILE")"
+fi
+
+# Read stdin content
+INPUT="$(cat)"
+if [[ -z "$INPUT" ]]; then
+  echo "Error: no input provided on stdin" >&2
+  exit 1
+fi
+
+# Build and send request to ollama
+RESPONSE=$(curl -sf \
+  --max-time "$TIMEOUT" \
+  -X POST "${OLLAMA_API}/api/generate" \
+  -H "Content-Type: application/json" \
+  -d "$(python3 -c "
+import json, sys
+data = {
+    'model': '${MODEL}',
+    'system': sys.argv[1],
+    'prompt': sys.argv[2],
+    'stream': False,
+    'options': {
+        'temperature': 0.1,
+        'top_p': 0.9
+    }
+}
+print(json.dumps(data))
+" "$SYSTEM_PROMPT" "$INPUT")" 2>&1)
+
+if [[ $? -ne 0 ]]; then
+  echo "Error: ollama request failed: $RESPONSE" >&2
+  exit 3
+fi
+
+# Extract response text
+OUTPUT=$(echo "$RESPONSE" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('response',''))" 2>/dev/null)
+
+if [[ -z "$OUTPUT" ]]; then
+  echo "Error: empty response from ollama" >&2
+  echo "Raw response: $RESPONSE" >&2
+  exit 3
+fi
+
+# For JSON tasks, clean and validate the output
+if [[ "$TASK" != "summarize" ]]; then
+  # Strip markdown code fences if present
+  CLEAN=$(echo "$OUTPUT" | python3 -c "
+import sys, json, re
+text = sys.stdin.read().strip()
+# Remove markdown code fences
+text = re.sub(r'^\`\`\`(?:json)?\s*', '', text, flags=re.MULTILINE)
+text = re.sub(r'\s*\`\`\`$', '', text, flags=re.MULTILINE)
+text = text.strip()
+# Validate it's JSON
+try:
+    obj = json.loads(text)
+    print(json.dumps(obj, indent=2))
+except json.JSONDecodeError as e:
+    # Try to find JSON in the text
+    match = re.search(r'\{.*\}', text, re.DOTALL)
+    if match:
+        try:
+            obj = json.loads(match.group())
+            print(json.dumps(obj, indent=2))
+        except:
+            sys.stderr.write(f'Warning: could not parse JSON from response\n')
+            print(text)
+    else:
+        sys.stderr.write(f'Warning: response is not valid JSON\n')
+        print(text)
+" 2>&1)
+  echo "$CLEAN"
+else
+  echo "$OUTPUT"
+fi

@@ -1,0 +1,72 @@
+# Venture Signal Engine — Scraper Configuration
+# Cron: every 4 hours (0 */4 * * *)
+# Orchestration: Claude via gstack /browse
+# Enrichment: llama3.1:8b via ip-enrichment/enrich
+
+name: vse
+display_name: Venture Signal Engine
+project_path: ~/Library/Mobile Documents/com~apple~CloudDocs/Venture Signal Engine
+enrichment_model: llama3.1:8b
+enrichment_task: enrich
+output_schema: ip-enrichment/schemas/vse-signal.json
+
+# Schedule (AEST = UTC+10)
+cron: "0 */4 * * *"
+# Runs at: 00:00, 04:00, 08:00, 12:00, 16:00, 20:00 UTC
+#          10:00, 14:00, 18:00, 22:00, 02:00, 06:00 AEST
+
+# DB target (VSE BullMQ queue)
+# NOTE: Docker shows redis at port 6379 (standard), not 39201 as documented in VSE CLAUDE.md
+# VSE worker runs at port 48100; scraper service at 8080
+output:
+  type: queue
+  queue_name: signal-ingestion
+  redis_url: "redis://localhost:6379"
+  fallback_path: ~/.gstack/scrapers/vse/queue/
+
+# Scrape targets (ordered by signal density)
+targets:
+  - name: ycombinator_news
+    url: https://news.ycombinator.com
+    selector: ".athing"
+    max_items: 30
+    auth_required: false
+
+  - name: techcrunch_startups
+    url: https://techcrunch.com/category/startups/
+    selector: "article"
+    max_items: 20
+    auth_required: false
+
+  - name: producthunt_daily
+    url: https://www.producthunt.com
+    selector: '[data-test="post-name"]'
+    max_items: 20
+    auth_required: false
+
+  - name: ycombinator_batch
+    url: https://www.ycombinator.com/companies
+    selector: "a._company_i9oky_355"
+    max_items: 50
+    auth_required: false
+    schedule_override: "0 9 * * 1"  # Weekly on Monday 9am UTC
+
+# Classification filters (passed to llama)
+classify_context: |
+  This is for the Venture Signal Engine. Classify as relevant if the content
+  is about: startup funding rounds, YC batch launches, new product launches,
+  notable founder hires, market pivots, or Series A-C investments in
+  technology startups. Classify as irrelevant if it's news articles, opinion
+  pieces, or non-startup company news.
+
+# Extraction schema
+extract_fields:
+  - company_name
+  - funding_stage  # seed|pre-seed|series-a|series-b|series-c|ipo|acquisition
+  - amount_usd
+  - investors      # array
+  - founders       # array
+  - description
+  - announcement_date
+  - source_url
+  - signal_type    # funding|launch|talent|market|product

@@ -1,0 +1,87 @@
+# Connexus — Client Engagement Engine Scraper Configuration
+# Cron: daily at 20:30 UTC (06:30 AEST)
+# Orchestration: Claude via gstack /browse (with authenticated LinkedIn session)
+# Enrichment: llama3.1:8b via ip-enrichment/enrich
+# NOTE: LinkedIn requires authenticated session — run /setup-browser-cookies first
+
+name: connexus
+display_name: Connexus Client Engagement Engine
+project_path: ~/Library/Mobile Documents/com~apple~CloudDocs/Connexus - Client Engagement Engine
+enrichment_model: llama3.1:8b
+enrichment_task: enrich
+output_schema: ip-enrichment/schemas/connexus-contact.json
+
+# Schedule (AEST = UTC+10)
+cron: "30 20 * * *"
+# 20:30 UTC = 06:30 AEST
+
+# Auth: LinkedIn cookies must be imported before first run
+# Run in a Claude Code session: /setup-browser-cookies
+auth:
+  browser: chrome
+  cookie_domains:
+    - linkedin.com
+    - www.linkedin.com
+
+# DB target
+output:
+  type: api
+  endpoint: "http://localhost:39300/api/contacts/enrich"  # Connexus app API
+  fallback_path: ~/.gstack/scrapers/connexus/queue/
+
+# Scrape targets — driven by Connexus CRM contact list
+# Claude fetches the active contact list first, then scrapes each
+targets:
+  - name: contacts_from_crm
+    source: api
+    api_url: "http://localhost:39300/api/contacts?status=active&limit=50"
+    # For each contact: scrape LinkedIn profile + company page
+    per_contact:
+      - type: linkedin_profile
+        url_template: "https://www.linkedin.com/in/{linkedin_handle}/"
+        fields: [headline, current_role, recent_posts, connections_count]
+      - type: linkedin_company
+        url_template: "https://www.linkedin.com/company/{company_linkedin_slug}/"
+        fields: [employee_count, recent_updates, job_postings]
+
+  - name: client_company_news
+    source: google_news
+    query_template: '"{company_name}" site:news.google.com'
+    max_items: 5
+    auth_required: false
+
+  - name: asx_announcements
+    url: https://www.asx.com.au/asx/statistics/announcementsearch.do
+    source: search
+    query_template: "{company_asx_code}"
+    max_items: 10
+    auth_required: false
+    # Only for contacts with asx_code field set
+
+# Classification filters
+classify_context: |
+  This is for Connexus Client Engagement Engine. Classify as relevant if the
+  content represents an engagement opportunity: role change, promotion, company
+  announcement, funding news, new project, tender/contract news, event
+  attendance, published content, or milestone. Classify as low relevance if
+  it's generic company news with no specific person-level signal.
+
+# Enrichment output
+extract_fields:
+  - contact_id          # from CRM
+  - contact_name
+  - current_role
+  - company_name
+  - recent_news         # array of {headline, date, source}
+  - role_change         # bool
+  - company_news        # bool
+  - engagement_triggers # array of specific triggers
+  - engagement_score    # float 0-1
+  - recommended_action  # string: "reach out|check in|monitor|no action"
+  - last_scraped        # ISO timestamp
+
+# Rate limiting (LinkedIn is strict)
+rate_limits:
+  delay_between_profiles_seconds: 8
+  max_profiles_per_run: 50
+  max_company_pages_per_run: 30

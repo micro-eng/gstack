@@ -1,0 +1,93 @@
+# Global Atlas — Data Centre & Energy Intel Scraper Configuration
+# Cron: twice daily (0 21 * * * and 0 9 * * *)
+# Orchestration: Claude via gstack /browse
+# Enrichment: llama3.1:8b via ip-enrichment/enrich
+
+name: global-atlas
+display_name: Global Data Centre & Energy Atlas
+project_path: ~/Library/Mobile Documents/com~apple~CloudDocs/Global Data Centre Energy
+enrichment_model: llama3.1:8b
+enrichment_task: enrich
+output_schema: ip-enrichment/schemas/atlas-facility.json
+
+# Schedule (AEST = UTC+10)
+cron: "0 21,9 * * *"
+# 21:00 UTC = 07:00 AEST next day (morning brief)
+# 09:00 UTC = 19:00 AEST (evening brief)
+
+# DB target (Atlas staged_intel pipeline)
+output:
+  type: script
+  # After enrichment, validate through Atlas staged_intel validator
+  validate_command: "cd ~/Library/Mobile Documents/com~apple~CloudDocs/Global Data Centre Energy && python shared/staged_intel.py validate"
+  write_command: "cd ~/Library/Mobile Documents/com~apple~CloudDocs/Global Data Centre Energy && python shared/staged_intel.py write"
+  fallback_path: ~/.gstack/scrapers/global-atlas/queue/
+
+# Scrape targets
+targets:
+  - name: datacenterdynamics
+    url: https://www.datacenterdynamics.com/en/news/
+    selector: "article"
+    max_items: 20
+    auth_required: false
+
+  - name: datacenterknoweledge
+    url: https://www.datacenterknowledge.com
+    selector: "article.post"
+    max_items: 20
+    auth_required: false
+
+  - name: reuters_technology
+    url: https://www.reuters.com/technology/
+    selector: "article"
+    max_items: 15
+    auth_required: false
+    keywords: ["data center", "data centre", "hyperscale", "cloud", "AI infrastructure"]
+
+  - name: microsoft_azure_blog
+    url: https://azure.microsoft.com/en-us/blog/
+    selector: "article"
+    max_items: 10
+    auth_required: false
+    keywords: ["data center", "region", "capacity", "sustainability"]
+
+  - name: aws_news
+    url: https://aws.amazon.com/about-aws/whats-new/
+    selector: ".m-card-text"
+    max_items: 15
+    auth_required: false
+    keywords: ["region", "zone", "infrastructure", "capacity"]
+
+  - name: google_cloud_blog
+    url: https://cloud.google.com/blog/
+    selector: "article"
+    max_items: 10
+    auth_required: false
+    keywords: ["data center", "region", "infrastructure", "AI", "energy"]
+
+# Classification filters
+classify_context: |
+  This is for the Global Data Centre & Energy Atlas. Classify as relevant if
+  the content is about: new data centre announcements, data centre expansions,
+  data centre acquisitions, energy infrastructure for data centres, hyperscaler
+  capacity builds, AI compute facility announcements, power purchase agreements
+  for compute, planning approvals for data centres, grid connection agreements.
+  Must include specific facility details (location, capacity, operator) to be
+  highly relevant. Generic cloud news is low relevance.
+
+# Extraction schema
+extract_fields:
+  - facility_name
+  - operator           # AWS|Azure|Google|Meta|Oracle|colocation|independent
+  - location_country
+  - location_city
+  - location_state
+  - capacity_mw        # IT load in megawatts
+  - total_power_mw     # total facility power draw
+  - energy_source      # renewable|grid|mixed|nuclear
+  - status             # announced|planning|approved|under-construction|operational
+  - announcement_date
+  - go_live_date
+  - investment_usd
+  - source_url
+  - facility_type      # hyperscale|colocation|edge|gpu-cluster
